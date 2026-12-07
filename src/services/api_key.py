@@ -575,7 +575,7 @@ class ApiKeyService:
         cached_tokens: int = 0,
         image_count: int = 0,
         db: AsyncSession | None = None,
-    ) -> bool:
+    ) -> InferenceCall | None:
         """
         Log usage of an API key and deduct credits from the user's balance.
         This method is called after the actual API call has happened, so we only log
@@ -594,7 +594,7 @@ class ApiKeyService:
                 a dedicated session is opened and committed.
 
         Returns:
-            Boolean indicating if the operation was successful
+            The flushed usage row, or None if the API key does not exist
         """
         logger.debug(f"Logging usage of {credits_used} credits for API key {key}")
 
@@ -605,11 +605,11 @@ class ApiKeyService:
                 )
 
             async with AsyncSessionLocal() as own_db:
-                success = await ApiKeyService._register_inference_call_on_session(
+                usage = await ApiKeyService._register_inference_call_on_session(
                     own_db, key, credits_used, model_name, input_tokens, output_tokens, cached_tokens, image_count
                 )
                 await own_db.commit()
-                return success
+                return usage
         except Exception as e:
             logger.error(f"Error logging API key usage for {key}: {e!s}", exc_info=True)
             raise
@@ -624,7 +624,7 @@ class ApiKeyService:
         output_tokens: int,
         cached_tokens: int,
         image_count: int,
-    ) -> bool:
+    ) -> InferenceCall | None:
         """Billing split, usage row, and overflow deduction on one session — flushed only.
 
         The deduction runs in the same transaction as the usage row so a failure rolls
@@ -636,7 +636,7 @@ class ApiKeyService:
 
         if not api_key:
             logger.warning(f"API key {key} not found")
-            return False
+            return None
 
         # Anchor the usage row + windows to the same instant so this call counts
         # in the window it opens (avoids python/DB clock skew).
@@ -755,4 +755,4 @@ class ApiKeyService:
                 logger.warning(f"Failed to fully deduct {charge} credits for API key {key}")
 
         await db.flush()
-        return True
+        return usage

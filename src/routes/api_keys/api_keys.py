@@ -1,7 +1,7 @@
 import uuid
 
 from fastapi import Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from src.config import config
 from src.interfaces.api_keys import (
@@ -21,6 +21,7 @@ from src.interfaces.api_keys import (
 )
 from src.models.api_key import ApiKey as ApiKeyDB
 from src.models.base import AsyncSessionLocal
+from src.models.inference_call import InferenceCall
 from src.models.user import User
 from src.routes.api_keys import router
 from src.services.aleph import aleph_service
@@ -155,6 +156,16 @@ async def delete_api_key(key_id: uuid.UUID, user: User = Depends(get_current_use
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error")
 
 
+async def _record_x402_settled_amount(usage_id: int, settled: float) -> None:
+    """Never raises: the usage report is already committed, and a failed report makes the gateway retry."""
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(update(InferenceCall).where(InferenceCall.id == usage_id).values(credits_used=settled))
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Failed to record x402 settled amount ${settled} on usage row {usage_id}: {e!s}", exc_info=True)
+
+
 @router.post("/admin/usage")  # type: ignore
 async def register_inference_call(usage_log: InferenceCallData) -> InferenceCallResponse:
     """Usage report by bearer API key — meter one inference call against the key that made it.
@@ -196,7 +207,7 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
         # Settled after the session block releases its pooled connection: settlement is
         # an external HTTP call (blockchain confirmation can take seconds) that must
         # not hold one.
-        x402_settlement: tuple[str, str | None, str | None, float] | None = None
+        x402_settlement: tuple[str, int, str | None, str | None, float] | None = None
 
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(ApiKeyDB).where(ApiKeyDB.key == usage_log.key))
@@ -302,7 +313,7 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
                     actual_cost = await aleph_service.calculate_price(
                         model_id=usage_log.model_name, image_count=usage_log.image_count
                     )
-                    success = await ApiKeyService.register_inference_call(
+                    usage = await ApiKeyService.register_inference_call(
                         key=usage_log.key,
                         credits_used=actual_cost,
                         model_name=usage_log.model_name,
@@ -316,7 +327,7 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
                         output_tokens=usage_log.output_tokens,
                         cached_tokens=usage_log.cached_tokens,
                     )
-                    success = await ApiKeyService.register_inference_call(
+                    usage = await ApiKeyService.register_inference_call(
                         key=usage_log.key,
                         credits_used=actual_cost,
                         model_name=usage_log.model_name,
@@ -325,7 +336,7 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
                         cached_tokens=usage_log.cached_tokens,
                         db=db,
                     )
-                if not success:
+                if usage is None:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND, detail=f"API key {usage_log.key} not found"
                     )
@@ -336,9 +347,11 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
                 # this must not depend on that sessionmaker detail). The settlement
                 # itself runs after the session block releases its connection.
                 masked_key = api_key.masked_key
+                usage_id = usage.id
                 await db.commit()
                 x402_settlement = (
                     masked_key,
+                    usage_id,
                     usage_log.payment_payload,
                     usage_log.payment_requirements,
                     actual_cost,
@@ -390,10 +403,13 @@ async def register_inference_call(usage_log: InferenceCallData) -> InferenceCall
                 await db.commit()
 
         if x402_settlement is not None:
-            masked_key, payment_payload, payment_requirements, actual_cost = x402_settlement
+            masked_key, usage_id, payment_payload, payment_requirements, actual_cost = x402_settlement
             if payment_payload and payment_requirements:
                 settled = await x402_service.settle_payment(payment_payload, payment_requirements, actual_cost)
-                if not settled:
+                if settled is not None:
+                    # The row was metered at token cost; credits_used holds what the payer was charged.
+                    await _record_x402_settled_amount(usage_id, settled)
+                else:
                     # Correlate the failed settlement with the just-committed usage
                     # row for operators; the cost disambiguates among concurrent
                     # calls on the same key; settle_payment never raises.

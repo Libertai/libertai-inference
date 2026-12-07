@@ -67,7 +67,7 @@ def _header(accepted):
 @pytest.mark.asyncio
 async def test_settle_posts_v2_body_to_cdp(monkeypatch):
     calls = _capture_post(monkeypatch)
-    assert await X402Service.settle_payment(_header(UPTO), json.dumps(UPTO), 0.012)
+    assert await X402Service.settle_payment(_header(UPTO), json.dumps(UPTO), 0.012) == 0.012
     (call,) = calls
     assert call["url"] == "https://api.cdp.coinbase.com/platform/v2/x402/settle"
     assert call["headers"]["Authorization"].startswith("Bearer ")
@@ -83,7 +83,7 @@ async def test_settle_reports_facilitator_failure(monkeypatch):
     _capture_post(monkeypatch, body={"success": False, "errorReason": "insufficient_funds"})
     payment = {"x402Version": 2, "accepted": UPTO, "payload": {"permit2Authorization": {"from": "0xPayer"}}}
     header = base64.b64encode(json.dumps(payment).encode()).decode()
-    assert not await X402Service.settle_payment(header, json.dumps(UPTO), 0.012)
+    assert await X402Service.settle_payment(header, json.dumps(UPTO), 0.012) is None
     (error,) = errors
     assert error.startswith("x402 settlement failed: payer=0xPayer scheme=upto amount=12000 status=200")
 
@@ -91,5 +91,17 @@ async def test_settle_reports_facilitator_failure(monkeypatch):
 @pytest.mark.asyncio
 async def test_settle_never_raises_on_garbage(monkeypatch):
     calls = _capture_post(monkeypatch)
-    assert not await X402Service.settle_payment("not base64!", "{}", 0.01)
+    assert await X402Service.settle_payment("not base64!", "{}", 0.01) is None
     assert not calls
+
+
+@pytest.mark.asyncio
+async def test_settle_returns_minimum_charged_for_tiny_usage(monkeypatch):
+    _capture_post(monkeypatch)
+    assert await X402Service.settle_payment(_header(UPTO), json.dumps(UPTO), 0.0000001) == 0.005
+
+
+@pytest.mark.asyncio
+async def test_settle_returns_signed_amount_for_exact(monkeypatch):
+    _capture_post(monkeypatch)
+    assert await X402Service.settle_payment(_header(EXACT), json.dumps(EXACT), 0.0000001) == 0.04
