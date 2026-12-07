@@ -462,6 +462,8 @@ class GlobalSubscriptionsRevenueStats(BaseModel):
     ``topups_daily`` covers completed Revolut credit purchases, excluding ``upgrade_remainder``
     grants and pending checkouts. Its window is widened back to the first day of ``start_date``'s
     calendar month so the client can draw a correct month-to-date line for a mid-month range.
+
+    ``x402_daily`` is what x402 payers were charged per day, over the same widened window.
     """
 
     current_mrr: float
@@ -472,6 +474,8 @@ class GlobalSubscriptionsRevenueStats(BaseModel):
     credits_daily: list[MrrDay]
     topups_daily: list[TopupDay]
     total_topups: float
+    x402_daily: list[TopupDay]
+    total_x402: float
 
 
 class TopupRow(BaseModel):

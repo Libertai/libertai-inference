@@ -1814,6 +1814,31 @@ class StatsService:
         return [(r.date, round(float(r.amount or 0.0), 2)) for r in rows]
 
     @staticmethod
+    async def _x402_revenue_by_day(db, start_date: date, end_date: date) -> list[tuple[date, float]]:
+        """USD charged to x402 payers per day: an x402 call's credits_used is its settled amount, or
+        its token cost when settlement failed."""
+        start_datetime = datetime.combine(start_date, datetime.min.time())
+        end_datetime = datetime.combine(end_date, datetime.max.time())
+
+        rows = (
+            await db.execute(
+                select(
+                    cast(InferenceCall.used_at, Date).label("date"),
+                    func.coalesce(func.sum(InferenceCall.credits_used), 0.0).label("amount"),
+                )
+                .join(ApiKey, ApiKey.id == InferenceCall.api_key_id)
+                .where(
+                    ApiKey.type == ApiKeyType.x402,
+                    InferenceCall.used_at >= start_datetime,
+                    InferenceCall.used_at <= end_datetime,
+                )
+                .group_by(cast(InferenceCall.used_at, Date))
+                .order_by(cast(InferenceCall.used_at, Date))
+            )
+        ).all()
+        return [(r.date, round(float(r.amount or 0.0), 6)) for r in rows]
+
+    @staticmethod
     def _topups_window_start(start_date: date) -> date:
         """First day of ``start_date``'s calendar month.
 
@@ -1902,6 +1927,12 @@ class StatsService:
                 topups_daily = [TopupDay(date=d.strftime("%Y-%m-%d"), amount=amount) for d, amount in topup_rows]
                 total_topups = round(sum(amount for d, amount in topup_rows if start_date <= d <= end_date), 2)
 
+                x402_rows = await StatsService._x402_revenue_by_day(
+                    db, StatsService._topups_window_start(start_date), end_date
+                )
+                x402_daily = [TopupDay(date=d.strftime("%Y-%m-%d"), amount=amount) for d, amount in x402_rows]
+                total_x402 = round(sum(amount for d, amount in x402_rows if start_date <= d <= end_date), 6)
+
                 today = datetime.now(timezone.utc).date()
                 by_tier = StatsService._mrr_by_tier_on(timelines, today)
                 credits_by_tier = StatsService._mrr_by_tier_on(credits_timelines, today)
@@ -1916,6 +1947,8 @@ class StatsService:
                     credits_daily=credits_daily,
                     topups_daily=topups_daily,
                     total_topups=total_topups,
+                    x402_daily=x402_daily,
+                    total_x402=total_x402,
                 )
         except Exception as e:
             logger.error(f"Error retrieving subscriptions revenue: {e!s}", exc_info=True)
