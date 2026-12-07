@@ -481,3 +481,52 @@ def test_subscriber_counts_ignore_the_unpaid_window():
     assert StatsService._subscribers_by_tier_day(timelines, date(2026, 2, 3), date(2026, 2, 3)) == {
         (date(2026, 2, 3), "plus"): 1
     }
+
+
+@pytest.mark.asyncio
+async def test_x402_daily_counts_only_x402_keys_widened_to_month_start(async_client):
+    """x402_daily sums what x402 payers were charged (credits_used on x402-key calls), widened back to
+    the 1st of start_date's month like topups_daily; total_x402 only sums days inside the range."""
+    from src.interfaces.api_keys import ApiKeyType
+    from src.models.api_key import ApiKey
+    from src.models.inference_call import InferenceCall
+    from src.services.api_key import ApiKeyService
+
+    before_range = date(2099, 10, 5)
+    in_range = date(2099, 10, 10)
+    start_date, end_date = date(2099, 10, 8), date(2099, 10, 10)
+    async with AsyncSessionLocal() as db:
+        user = User(email=f"revenue-x402-{uuid.uuid4().hex}@example.com")
+        db.add(user)
+        headers = await _mk_staff_headers(db)
+        await db.commit()
+    x402_key = await ApiKeyService.create_api_key(user_id=user.id, name="x402", key_type=ApiKeyType.x402)
+    api_key = await ApiKeyService.create_api_key(user_id=user.id, name="api", key_type=ApiKeyType.api)
+
+    async with AsyncSessionLocal() as db:
+        for key_id, day, credits in (
+            (x402_key.id, before_range, 0.005),
+            (x402_key.id, in_range, 0.005),
+            (x402_key.id, in_range, 0.012),
+            (api_key.id, in_range, 7.0),  # prepaid usage, not x402 revenue
+        ):
+            call = InferenceCall(api_key_id=key_id, credits_used=credits, model_name="m")
+            call.used_at = datetime.combine(day, datetime.min.time().replace(hour=12))
+            db.add(call)
+        await db.commit()
+
+    try:
+        resp = await async_client.get(
+            f"/stats/global/subscriptions/revenue?start_date={start_date}&end_date={end_date}", headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        amounts_by_date = {d["date"]: d["amount"] for d in body["x402_daily"]}
+        assert amounts_by_date.get(before_range.strftime("%Y-%m-%d")) == pytest.approx(0.005)
+        assert amounts_by_date.get(in_range.strftime("%Y-%m-%d")) == pytest.approx(0.017)
+        assert body["total_x402"] == pytest.approx(0.017)
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(ApiKey).where(ApiKey.id.in_([x402_key.id, api_key.id])))
+            await db.execute(delete(User).where(User.id == user.id))
+            await db.commit()
