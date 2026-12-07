@@ -79,8 +79,10 @@ class X402Service:
         return {**payment_requirements, "amount": str(min(charged, authorized))}
 
     @staticmethod
-    async def settle_payment(payment_payload: str, payment_requirements: str, actual_amount: float) -> bool:
+    async def settle_payment(payment_payload: str, payment_requirements: str, actual_amount: float) -> float | None:
         """Settle a standard x402 v2 payment through the CDP facilitator.
+
+        Returns the USD amount settled, or None if the settlement failed.
 
         payment_payload is the client's base64 PAYMENT-SIGNATURE header, payment_requirements
         the JSON requirements it signed (its `accepted`), both relayed by the model server.
@@ -98,7 +100,7 @@ class X402Service:
                 )
             if response.status_code == 200 and response.json().get("success"):
                 logger.info(f"x402 payment settled ({requirements['amount']} USDC atomic units)")
-                return True
+                return int(requirements["amount"]) / 1_000_000
             # Served but unpaid, e.g. the payer moved funds after /verify: one stable,
             # greppable line per occurrence to spot abusive payers.
             authorization = payload.get("payload", {})
@@ -107,10 +109,10 @@ class X402Service:
                 f"x402 settlement failed: payer={authorization.get('from')} scheme={requirements.get('scheme')} "
                 f"amount={requirements.get('amount')} status={response.status_code} response={response.text}"
             )
-            return False
+            return None
         except Exception as e:
             logger.error(f"x402 settlement exception: {e}", exc_info=True)
-            return False
+            return None
 
 
 x402_service = X402Service()

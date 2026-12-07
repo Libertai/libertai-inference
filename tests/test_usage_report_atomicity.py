@@ -72,6 +72,12 @@ async def _inference_call_count(api_key_id) -> int:
     return int(count or 0)
 
 
+async def _inference_call_credits(api_key_id) -> list[float]:
+    async with AsyncSessionLocal() as db:
+        rows = await db.execute(select(InferenceCall.credits_used).where(InferenceCall.api_key_id == api_key_id))
+    return list(rows.scalars())
+
+
 async def _chat_request_count(api_key_id) -> int:
     async with AsyncSessionLocal() as db:
         count = (
@@ -122,7 +128,7 @@ async def test_deduction_failure_rolls_back_usage_row(monkeypatch):
         ok = await ApiKeyService.register_inference_call(
             key=api_key.full_key, credits_used=_OVERFLOW_CALL, model_name="m"
         )
-        assert ok is True
+        assert ok is not None
         assert await _inference_call_count(api_key.id) == 1
         assert await _balance(user_id) == pytest.approx(9.0)  # overflow deducted exactly once
     finally:
@@ -212,7 +218,7 @@ async def test_x402_usage_report_settles_after_metering(monkeypatch, async_clien
         settled["payload"] = payment_payload
         settled["requirements"] = payment_requirements
         settled["cost"] = actual_cost
-        return True
+        return 0.005
 
     monkeypatch.setattr(route_module.x402_service, "settle_payment", _spy_settle)
 
@@ -236,6 +242,7 @@ async def test_x402_usage_report_settles_after_metering(monkeypatch, async_clien
         assert settled["cost"] == 3.0
         assert settled["payload"] == '{"x402Version": 2}'
         assert settled["requirements"] == '{"maxAmountRequired": 3000000}'
+        assert await _inference_call_credits(api_key.id) == [pytest.approx(0.005)]  # what the payer was charged
     finally:
         await _cleanup(user_id, api_key.id)
 
@@ -254,7 +261,7 @@ async def test_x402_usage_report_without_payload_meters_but_skips_settle(monkeyp
 
     async def _spy_settle(*_args):
         settle_calls.append(_args)
-        return True
+        return 0.005
 
     monkeypatch.setattr(route_module.x402_service, "settle_payment", _spy_settle)
 
@@ -286,8 +293,8 @@ async def test_x402_usage_report_register_failure_returns_404(monkeypatch, async
     async def _fake_calculate_price(**_kwargs) -> float:
         return 3.0
 
-    async def _failing_register(*_args, **_kwargs) -> bool:
-        return False
+    async def _failing_register(*_args, **_kwargs) -> None:
+        return None
 
     monkeypatch.setattr(route_module.aleph_service, "calculate_price", _fake_calculate_price)
     monkeypatch.setattr(route_module.ApiKeyService, "register_inference_call", _failing_register)
@@ -296,7 +303,7 @@ async def test_x402_usage_report_register_failure_returns_404(monkeypatch, async
 
     async def _spy_settle(*_args):
         settle_calls.append(_args)
-        return True
+        return 0.005
 
     monkeypatch.setattr(route_module.x402_service, "settle_payment", _spy_settle)
 
@@ -381,8 +388,8 @@ async def test_x402_settlement_failure_still_meters(monkeypatch, async_client):
 
     monkeypatch.setattr(route_module.aleph_service, "calculate_price", _fake_calculate_price)
 
-    async def _failing_settle(*_args) -> bool:
-        return False
+    async def _failing_settle(*_args) -> None:
+        return None
 
     monkeypatch.setattr(route_module.x402_service, "settle_payment", _failing_settle)
 
@@ -402,6 +409,7 @@ async def test_x402_settlement_failure_still_meters(monkeypatch, async_client):
         )
         assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
         assert await _inference_call_count(api_key.id) == 1  # metering still committed
+        assert await _inference_call_credits(api_key.id) == [pytest.approx(3.0)]  # token cost kept
     finally:
         await _cleanup(user_id, api_key.id)
 

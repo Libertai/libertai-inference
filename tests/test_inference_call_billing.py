@@ -50,14 +50,14 @@ async def test_per_user_chat_window_then_overflow_to_prepaid():
     ok = await ApiKeyService.register_inference_call(
         key=chat_key.full_key, credits_used=FREE_5H * 0.8, model_name="test-model"
     )
-    assert ok is True
+    assert ok is not None
     assert await _balance(user_id) == pytest.approx(10.0)  # within free window — not charged
 
     # Second call pushes cumulative usage past the free window -> overflow draws from prepaid.
     ok = await ApiKeyService.register_inference_call(
         key=chat_key.full_key, credits_used=FREE_5H * 4, model_name="test-model"
     )
-    assert ok is True
+    assert ok is not None
     assert await _balance(user_id) < 10.0  # overflow charged to prepaid
 
 
@@ -92,7 +92,7 @@ async def test_shared_free_chat_key_never_deducts(monkeypatch):
         credits_used=2.5,
         model_name="test-model",  # > free weekly cap 2.0
     )
-    assert ok is True
+    assert ok is not None
     balance_after_priming = await _balance(user_id)
     assert balance_after_priming < 10.0  # confirms a normal key deducts once past the window
 
@@ -100,7 +100,7 @@ async def test_shared_free_chat_key_never_deducts(monkeypatch):
     chat_key = await ApiKeyService.get_or_create_chat_api_key(user_id=user_id, user_address=address)
     monkeypatch.setattr(config, "LIBERTAI_CHAT_API_KEY", chat_key.full_key)
     ok = await ApiKeyService.register_inference_call(key=chat_key.full_key, credits_used=5.0, model_name="test-model")
-    assert ok is True
+    assert ok is not None
     assert await _balance(user_id) == balance_after_priming  # shared free key is never charged
 
 
@@ -115,7 +115,7 @@ async def test_api_key_usage_beyond_free_window_charges_only_overflow():
 
     ok = await ApiKeyService.register_inference_call(key=api_key.full_key, credits_used=3.0, model_name="test-model")
 
-    assert ok is True
+    assert ok is not None
     assert await _balance(user_id) == pytest.approx(10.0 - (3.0 - FREE_5H))
 
 
@@ -137,7 +137,7 @@ async def test_concurrent_first_calls_both_register():
         ApiKeyService.register_inference_call(key=api_key.full_key, credits_used=0.1, model_name="m"),
         ApiKeyService.register_inference_call(key=api_key.full_key, credits_used=0.1, model_name="m"),
     )
-    assert results == [True, True]
+    assert all(r is not None for r in results)
 
     async with AsyncSessionLocal() as db:
         count = (
