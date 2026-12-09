@@ -38,7 +38,7 @@ from src.services.payments.manager import PaymentManager, ProviderCancelFailed
 from src.services.payments.owner import Owner
 from src.services.payments.registry import payment_registry
 from src.services.payments.tier_push import drain_pending_tier_pushes, push_ready
-from src.subscription_tiers import DEFAULT_TIER, SUBSCRIPTION_TIERS
+from src.subscription_tiers import PAYG_TIER, SUBSCRIPTION_TIERS
 from src.topup_packs import TOPUP_PACKS, get_pack
 from src.utils.cron import scheduler
 from src.utils.frontend import resolve_frontend_base
@@ -173,6 +173,11 @@ async def list_providers(user: User = Depends(get_current_user)) -> list[Payment
     ]
 
 
+def _reject_payg(user: User) -> None:
+    if user.default_tier == PAYG_TIER:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is billed in credits only")
+
+
 @router.get("/tiers", description="Subscription tiers and their pricing/allowances")  # type: ignore
 async def list_tiers() -> list[TierResponse]:
     return [
@@ -263,6 +268,7 @@ async def topup(body: TopupRequest, request: Request, user: User = Depends(get_c
 async def subscribe(
     body: SubscribeRequest, request: Request, user: User = Depends(get_current_user)
 ) -> CheckoutResponse:
+    _reject_payg(user)
     if body.provider == "credits":
         async with AsyncSessionLocal() as db:
             if not await _user_wallet_chains(db, user.id):
@@ -304,6 +310,7 @@ async def subscribe(
 async def upgrade(
     body: SubscribeRequest, request: Request, user: User = Depends(get_current_user)
 ) -> CheckoutResponse:
+    _reject_payg(user)
     if body.provider == "credits":
         async with AsyncSessionLocal() as db:
             if not await _user_wallet_chains(db, user.id):
@@ -354,6 +361,7 @@ async def upgrade(
 
 @router.post("/restart", description="Replace a subscription whose payment failed with a fresh checkout")  # type: ignore
 async def restart(body: RestartRequest, request: Request, user: User = Depends(get_current_user)) -> CheckoutResponse:
+    _reject_payg(user)
     provider = _require_provider(body.provider)
     currency = resolve_currency(request)
     async with AsyncSessionLocal() as db:
@@ -447,6 +455,7 @@ async def cancel(user: User = Depends(get_current_user)) -> CancelResponse:
 
 @router.post("/resume", description="Undo a scheduled cancellation or downgrade before it takes effect")  # type: ignore
 async def resume(user: User = Depends(get_current_user)) -> ResumeResponse:
+    _reject_payg(user)
     async with AsyncSessionLocal() as db:
         sub = (
             await db.execute(
@@ -501,7 +510,7 @@ async def get_subscription(user: User = Depends(get_current_user)) -> Subscripti
 
     has_sub = sub is not None
     return SubscriptionResponse(
-        tier=(sub.tier if sub and sub.status == "active" else DEFAULT_TIER),
+        tier=(sub.tier if sub and sub.status == "active" else allowance.tier),
         has_subscription=has_sub,
         status=sub.status if sub else None,
         provider=sub.provider if sub else None,
