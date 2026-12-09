@@ -37,6 +37,7 @@ async def _setup(
     sub_tier: str | None = None,
     sub_status: str = "active",
     sub_period_end: datetime | None = None,
+    default_tier: str | None = None,
 ) -> tuple[uuid.UUID, str]:
     """User + one API key, returning (user_id, raw key).
 
@@ -48,6 +49,7 @@ async def _setup(
     async with AsyncSessionLocal() as db:
         user = User(email=f"usage-{uuid.uuid4().hex}@example.com")
         user.monthly_extra_credit_cap = cap
+        user.default_tier = default_tier
         if suspended:
             user.suspended_at = now
         db.add(user)
@@ -317,3 +319,13 @@ async def test_usage_ignores_a_non_active_subscription(async_client):
             assert body["current_period_end"] is None, status
         finally:
             await _cleanup(user_id)
+
+
+async def test_usage_reports_payg_plan(async_client):
+    user_id, key = await _setup(default_tier="payg", prepaid=7.0)
+    try:
+        body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert body["plan"] == "payg"
+        assert body["extra_usage_credits"] == 7.0
+    finally:
+        await _cleanup(user_id)

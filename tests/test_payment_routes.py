@@ -825,3 +825,78 @@ async def test_topup_revolut_rejected_for_wallet_user(async_client, monkeypatch)
         assert seen.get("calls", 0) == 0
     finally:
         await _cleanup(user.id)
+
+
+PAYG_REFUSAL = "This account is billed in credits only"
+
+
+async def _make_payg(user_id) -> None:
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        user.default_tier = "payg"
+        await db.commit()
+
+
+async def test_subscribe_refused_for_payg(async_client):
+    email_user, email_headers = await _auth_user()
+    wallet_user, wallet_headers = await _wallet_user()
+    try:
+        await _make_payg(email_user.id)
+        await _make_payg(wallet_user.id)
+        for headers, provider in ((email_headers, "revolut"), (wallet_headers, "credits")):
+            resp = await async_client.post(
+                "/payments/subscribe", json={"provider": provider, "tier": "go"}, headers=headers
+            )
+            assert resp.status_code == 403, resp.text
+            assert resp.json()["detail"] == PAYG_REFUSAL
+        async with AsyncSessionLocal() as db:
+            count = await db.scalar(
+                select(func.count())
+                .select_from(PlanSubscription)
+                .where(PlanSubscription.user_id.in_([email_user.id, wallet_user.id]))
+            )
+        assert count == 0
+    finally:
+        await _cleanup(email_user.id)
+        await _cleanup(wallet_user.id)
+
+
+async def test_upgrade_resume_restart_refused_for_payg(async_client):
+    user, headers = await _auth_user()
+    try:
+        await _make_payg(user.id)
+        calls = (
+            ("/payments/upgrade", {"provider": "revolut", "tier": "plus"}),
+            ("/payments/restart", {"provider": "revolut"}),
+            ("/payments/resume", None),
+        )
+        for path, body in calls:
+            resp = await async_client.post(path, json=body, headers=headers)
+            assert resp.status_code == 403, (path, resp.text)
+            assert resp.json()["detail"] == PAYG_REFUSAL
+    finally:
+        await _cleanup(user.id)
+
+
+async def test_topup_allowed_for_payg(async_client, monkeypatch):
+    user, headers = await _auth_user()
+    seen: dict = {}
+    _stub_topup_provider(monkeypatch, seen, f"ord_payg_{user.id}")
+    monkeypatch.setattr("src.routes.payments.payments.resolve_currency", lambda request: "USD")
+    try:
+        await _make_payg(user.id)
+        resp = await async_client.post("/payments/topup", json={"provider": "revolut", "amount": 10}, headers=headers)
+        assert resp.status_code == 200, resp.text
+    finally:
+        await _cleanup(user.id)
+
+
+async def test_subscription_reports_payg_tier(async_client):
+    user, headers = await _auth_user()
+    try:
+        await _make_payg(user.id)
+        body = (await async_client.get("/payments/subscription", headers=headers)).json()
+        assert body["tier"] == "payg"
+        assert body["window_5h_used_percent"] == 0
+    finally:
+        await _cleanup(user.id)
