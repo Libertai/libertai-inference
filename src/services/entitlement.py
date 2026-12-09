@@ -398,6 +398,19 @@ async def spend_since(db: AsyncSession, user_id: uuid.UUID, cutoffs: dict[str, d
     return {name: float(row._mapping[name]) for name in cutoffs}
 
 
+async def key_month_usage(db: AsyncSession, api_key_id: uuid.UUID, now: datetime) -> float:
+    """Credits a key used this calendar month: the figure its ``monthly_limit`` is enforced against."""
+    first_day, next_month = current_month_bounds(now)
+    usage = await db.scalar(
+        select(sql_func.coalesce(sql_func.sum(InferenceCall.credits_used), 0.0)).where(
+            InferenceCall.api_key_id == api_key_id,
+            InferenceCall.used_at >= first_day,
+            InferenceCall.used_at < next_month,
+        )
+    )
+    return float(usage or 0.0)
+
+
 async def monthly_charge_room(
     db: AsyncSession, user_id: uuid.UUID, api_key: ApiKeyDB, tier_covered: float, now: datetime
 ) -> float | None:
@@ -412,16 +425,8 @@ async def monthly_charge_room(
         month_overflow = (await month_overflow_by_users(db, {user_id}, now)).get(user_id, 0.0)
         rooms.append(cap - month_overflow)
     if api_key.monthly_limit is not None:
-        first_day, next_month = current_month_bounds(now)
-        key_usage = await db.scalar(
-            select(sql_func.coalesce(sql_func.sum(InferenceCall.credits_used), 0.0)).where(
-                InferenceCall.api_key_id == api_key.id,
-                InferenceCall.used_at >= first_day,
-                InferenceCall.used_at < next_month,
-            )
-        )
         # The key limit counts all usage, so the tier-covered part of this call uses room too.
-        rooms.append(api_key.monthly_limit - float(key_usage or 0.0) - tier_covered)
+        rooms.append(api_key.monthly_limit - await key_month_usage(db, api_key.id, now) - tier_covered)
     return max(0.0, min(rooms)) if rooms else None
 
 
