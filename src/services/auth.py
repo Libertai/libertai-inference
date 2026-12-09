@@ -97,7 +97,12 @@ async def get_current_user(
 
 
 async def get_user_from_api_key(authorization: str | None = Header(default=None)) -> User:
-    """Resolve the owner of an inference API key sent as ``Authorization: Bearer <key>``.
+    """Owner of the inference API key sent as ``Authorization: Bearer <key>``."""
+    return (await get_owned_api_key(authorization)).user
+
+
+async def get_owned_api_key(authorization: str | None = Header(default=None)) -> ApiKeyDB:
+    """Resolve an inference API key sent as ``Authorization: Bearer <key>``, with its owner loaded.
 
     Only a user's own inference credentials qualify (api, cli): chat keys belong to the
     apps, liberclaw/x402/pool to services. A key that cannot run inference cannot read
@@ -131,7 +136,7 @@ async def get_user_from_api_key(authorization: str | None = Header(default=None)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
     if api_key.user.suspended_at is not None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
-    return api_key.user
+    return api_key
 
 
 async def require_staff(user: User = Depends(get_current_user)) -> User:

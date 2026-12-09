@@ -29,6 +29,7 @@ from src.subscription_tiers import SUBSCRIPTION_TIERS, get_tier
 async def _setup(
     *,
     key_type: ApiKeyType = ApiKeyType.api,
+    key_monthly_limit: float | None = None,
     is_active: bool = True,
     deleted: bool = False,
     expires_at: datetime | None = None,
@@ -66,6 +67,7 @@ async def _setup(
             user_id=user.id,
             type=key_type,
             expires_at=expires_at,
+            monthly_limit=key_monthly_limit,
         )
         key.is_active = is_active
         if deleted:
@@ -334,7 +336,8 @@ async def test_usage_payg_shape(async_client):
     user_id, key = await _setup(default_tier="payg", prepaid=7.0)
     try:
         body = (await async_client.get("/usage", headers=_bearer(key))).json()
-        assert set(body) == {"plan", "balance", "spend", "monthly_spend_cap"}
+        assert set(body) == {"plan", "balance", "spend", "monthly_spend_cap", "key"}
+        assert body["key"] == {"monthly_limit": None}
         assert body["plan"] == "payg"
         assert body["balance"] == 7.0
         assert body["monthly_spend_cap"] is None
@@ -418,3 +421,32 @@ async def test_usage_openapi_still_generates(async_client):
 
 def test_plan_usage_response_covers_every_subscription_tier():
     assert set(get_args(PlanUsageResponse.model_fields["plan"].annotation)) == set(SUBSCRIPTION_TIERS)
+
+
+async def test_usage_payg_key_monthly_limit_remaining(async_client):
+    user_id, key = await _setup(
+        default_tier="payg", prepaid=50.0, key_monthly_limit=10.0, calls=((4.0, timedelta(hours=1)),)
+    )
+    try:
+        # Another key of the same owner does not consume this key's limit.
+        async with AsyncSessionLocal() as db:
+            other = ApiKeyDB(key=ApiKeyDB.generate_key(), name=uuid.uuid4().hex, user_id=user_id, type=ApiKeyType.api)
+            db.add(other)
+            await db.flush()
+            db.add(InferenceCall(api_key_id=other.id, credits_used=3.0, model_name="m", tier_credits_used=0.0))
+            await db.commit()
+        body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert body["key"] == {"monthly_limit": {"limit": 10.0, "remaining": pytest.approx(6.0)}}
+    finally:
+        await _cleanup(user_id)
+
+
+async def test_usage_payg_key_monthly_limit_remaining_floors_at_zero(async_client):
+    user_id, key = await _setup(
+        default_tier="payg", prepaid=50.0, key_monthly_limit=2.0, calls=((5.0, timedelta(hours=1)),)
+    )
+    try:
+        body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert body["key"]["monthly_limit"] == {"limit": 2.0, "remaining": 0.0}
+    finally:
+        await _cleanup(user_id)

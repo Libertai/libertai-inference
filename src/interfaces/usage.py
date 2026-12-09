@@ -41,6 +41,17 @@ class SpendCap(BaseModel):
     used: float  # this calendar month, the figure the cap is enforced against
 
 
+class KeyLimit(BaseModel):
+    limit: float
+    remaining: float  # this calendar month, floored at 0; at 0 the key is refused
+
+
+class KeyUsage(BaseModel):
+    """The calling key's own limit. Balance and spend are the account's, shared by all its keys."""
+
+    monthly_limit: KeyLimit | None
+
+
 class PaygUsageResponse(BaseModel):
     """A credits-only key owner: no plan or allowance windows, only balance and spend."""
 
@@ -49,6 +60,7 @@ class PaygUsageResponse(BaseModel):
     balance: float
     spend: SpendWindows
     monthly_spend_cap: SpendCap | None
+    key: KeyUsage
 
 
 UsageResponse = Annotated[PaygUsageResponse | PlanUsageResponse, Field(discriminator="plan")]
