@@ -370,6 +370,34 @@ async def month_overflow_by_users(db: AsyncSession, user_ids: set[uuid.UUID], no
     return {row[0]: float(row[1]) for row in rows}
 
 
+async def spend_since(db: AsyncSession, user_id: uuid.UUID, cutoffs: dict[str, datetime]) -> dict[str, float]:
+    """Credits charged across a user's chargeable keys since each named cutoff, in one query."""
+    # The lower bound lets the (api_key_id, used_at) index skip history older than every cutoff.
+    conditions = [
+        ApiKeyDB.user_id == user_id,
+        ApiKeyDB.type.in_(CHARGEABLE_KEY_TYPES),
+        InferenceCall.used_at >= min(cutoffs.values()),
+    ]
+    # The shared anonymous chat key is chargeable-typed but never user-billed.
+    if config.LIBERTAI_CHAT_API_KEY:
+        conditions.append(ApiKeyDB.key != config.LIBERTAI_CHAT_API_KEY)
+    columns = [
+        sql_func.coalesce(sql_func.sum(InferenceCall.credits_used).filter(InferenceCall.used_at >= cutoff), 0.0).label(
+            name
+        )
+        for name, cutoff in cutoffs.items()
+    ]
+    row = (
+        await db.execute(
+            select(*columns)
+            .select_from(InferenceCall)
+            .join(ApiKeyDB, InferenceCall.api_key_id == ApiKeyDB.id)
+            .where(*conditions)
+        )
+    ).one()
+    return {name: float(row._mapping[name]) for name in cutoffs}
+
+
 async def monthly_charge_room(
     db: AsyncSession, user_id: uuid.UUID, api_key: ApiKeyDB, tier_covered: float, now: datetime
 ) -> float | None:
