@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from src.interfaces.api_keys import ApiKeyType
 from src.interfaces.credits import CreditTransactionProvider, CreditTransactionStatus
@@ -18,13 +19,14 @@ from src.models.user import User
 from src.services.entitlement import (
     WINDOW_5H,
     WINDOW_WEEKLY,
+    active_tiers_by_users,
     compute_source,
     get_allowance_state,
     open_windows,
     remaining_allowance,
     window_usage_by_users,
 )
-from src.subscription_tiers import get_tier
+from src.subscription_tiers import SUBSCRIPTION_TIERS, get_tier
 
 NOW = datetime(2026, 6, 3, 12, 0, 0)
 FREE = get_tier("free")
@@ -230,3 +232,64 @@ async def test_saturated_weekly_window_blocks_through_query_path(db):
 
     state = await get_allowance_state(db, user.id, now=NOW)
     assert state.source == "blocked"
+
+
+async def _payg(db, user: User) -> None:
+    user.default_tier = "payg"
+    await db.flush()
+
+
+def test_payg_tier_has_zero_allowance():
+    payg = get_tier("payg")
+    assert payg.window_5h_credits == 0.0
+    assert payg.weekly_credits == 0.0
+    assert "payg" not in SUBSCRIPTION_TIERS
+
+
+@pytest.mark.asyncio
+async def test_payg_user_with_prepaid_uses_prepaid(db):
+    user = await _user(db)
+    await _payg(db, user)
+    await _credit(db, user.id, 10.0)
+    state = await get_allowance_state(db, user.id, now=NOW)
+    assert state.tier == "payg"
+    assert state.source == "prepaid"
+    assert state.allowed is True
+
+
+@pytest.mark.asyncio
+async def test_payg_user_without_prepaid_blocked(db):
+    user = await _user(db)
+    await _payg(db, user)
+    await _credit(db, user.id, 0.01)
+    state = await get_allowance_state(db, user.id, now=NOW)
+    assert state.source == "blocked"
+    assert state.allowed is False
+
+
+@pytest.mark.asyncio
+async def test_payg_user_with_active_sub_keeps_sub_tier(db):
+    user = await _user(db)
+    await _payg(db, user)
+    await _subscribe(db, user.id, "go")
+    state = await get_allowance_state(db, user.id, now=NOW)
+    assert state.tier == "go"
+
+
+@pytest.mark.asyncio
+async def test_active_tiers_by_users_resolves_default_tier(db):
+    free_user = await _user(db)
+    payg_user = await _user(db)
+    await _payg(db, payg_user)
+    go_user = await _user(db)
+    await _subscribe(db, go_user.id, "go")
+    tiers = await active_tiers_by_users(db, {free_user.id, payg_user.id, go_user.id})
+    assert tiers == {free_user.id: "free", payg_user.id: "payg", go_user.id: "go"}
+
+
+@pytest.mark.asyncio
+async def test_default_tier_rejects_unknown_value(db):
+    user = await _user(db)
+    user.default_tier = "PAYG"
+    with pytest.raises(IntegrityError):
+        await db.flush()

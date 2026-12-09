@@ -163,6 +163,18 @@ SUBSCRIPTION_TIERS: dict[str, TierConfig] = {
     ),
 }
 
+# Credits-only accounts: no allowance, every call billed from prepaid. Deliberately absent from
+# SUBSCRIPTION_TIERS so it is never listed, ordered or subscribable; reachable only through
+# users.default_tier.
+PAYG_TIER = "payg"
+PAYG_TIER_CONFIG = TierConfig(
+    name=PAYG_TIER,
+    price_cents=0,
+    currency=DEFAULT_CURRENCY,
+    window_5h_credits=0.0,
+    weekly_credits=0.0,
+)
+
 # Higher index = higher tier (used for up/downgrade validation).
 TIER_ORDER: dict[str, int] = {name: i for i, name in enumerate(SUBSCRIPTION_TIERS)}
 PAID_TIERS: set[str] = {name for name, cfg in SUBSCRIPTION_TIERS.items() if cfg.is_paid}
@@ -240,6 +252,8 @@ def _tiers_for(product: str) -> dict[str, TierConfig]:
 
 
 def get_tier(tier: str, product: str = PRODUCT_LIBERTAI) -> TierConfig:
+    if product == PRODUCT_LIBERTAI and tier == PAYG_TIER:
+        return PAYG_TIER_CONFIG
     cfg = _tiers_for(product).get(tier)
     if cfg is None:
         raise ValueError(f"Unknown tier: {tier}")
