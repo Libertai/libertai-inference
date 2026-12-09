@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Final
 
 from src.config import config
 from src.utils.logger import setup_logger
@@ -166,7 +167,7 @@ SUBSCRIPTION_TIERS: dict[str, TierConfig] = {
 # Credits-only accounts: no allowance, every call billed from prepaid. Deliberately absent from
 # SUBSCRIPTION_TIERS so it is never listed, ordered or subscribable; reachable only through
 # users.default_tier.
-PAYG_TIER = "payg"
+PAYG_TIER: Final = "payg"
 PAYG_TIER_CONFIG = TierConfig(
     name=PAYG_TIER,
     price_cents=0,

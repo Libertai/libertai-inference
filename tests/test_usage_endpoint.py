@@ -5,11 +5,15 @@ Runs against the committed DB with real ``datetime.now()``; each test cleans up 
 
 import uuid
 from datetime import datetime, timedelta
+from typing import get_args
 
+import pytest
 from sqlalchemy import delete
 
+from src.config import config
 from src.interfaces.api_keys import ApiKeyType
 from src.interfaces.credits import CreditTransactionProvider, CreditTransactionStatus
+from src.interfaces.usage import PlanUsageResponse
 from src.models.api_key import ApiKey as ApiKeyDB
 from src.models.base import AsyncSessionLocal
 from src.models.credit_transaction import CreditTransaction
@@ -18,8 +22,8 @@ from src.models.inference_call import InferenceCall
 from src.models.plan_subscription import PlanSubscription
 from src.models.user import User
 from src.services.auth_tokens import create_access_token
-from src.services.entitlement import WINDOW_5H, WINDOW_WEEKLY
-from src.subscription_tiers import get_tier
+from src.services.entitlement import WINDOW_5H, WINDOW_WEEKLY, current_month_bounds
+from src.subscription_tiers import SUBSCRIPTION_TIERS, get_tier
 
 
 async def _setup(
@@ -38,6 +42,7 @@ async def _setup(
     sub_status: str = "active",
     sub_period_end: datetime | None = None,
     default_tier: str | None = None,
+    calls: tuple[tuple[float, timedelta], ...] = (),
 ) -> tuple[uuid.UUID, str]:
     """User + one API key, returning (user_id, raw key).
 
@@ -87,6 +92,10 @@ async def _setup(
         if overflow:
             call = InferenceCall(api_key_id=key.id, credits_used=overflow, model_name="m", tier_credits_used=0.0)
             call.used_at = now - timedelta(minutes=20)
+            db.add(call)
+        for credits, age in calls:
+            call = InferenceCall(api_key_id=key.id, credits_used=credits, model_name="m", tier_credits_used=0.0)
+            call.used_at = now - age
             db.add(call)
         if sub_tier:
             db.add(
@@ -321,11 +330,91 @@ async def test_usage_ignores_a_non_active_subscription(async_client):
             await _cleanup(user_id)
 
 
-async def test_usage_reports_payg_plan(async_client):
+async def test_usage_payg_shape(async_client):
     user_id, key = await _setup(default_tier="payg", prepaid=7.0)
     try:
         body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert set(body) == {"plan", "balance", "spend", "monthly_spend_cap"}
         assert body["plan"] == "payg"
-        assert body["extra_usage_credits"] == 7.0
+        assert body["balance"] == 7.0
+        assert body["monthly_spend_cap"] is None
     finally:
         await _cleanup(user_id)
+
+
+async def test_usage_payg_spend_buckets(async_client):
+    ages = (timedelta(hours=1), timedelta(days=3), timedelta(days=8))
+    user_id, key = await _setup(default_tier="payg", prepaid=50.0, calls=tuple(zip((1.0, 2.0, 4.0), ages)))
+    try:
+        spend = (await async_client.get("/usage", headers=_bearer(key))).json()["spend"]
+        assert spend["last_24h"] == pytest.approx(1.0)
+        assert spend["last_7d"] == pytest.approx(3.0)
+        first_day, _ = current_month_bounds(datetime.now())
+        in_month = sum(c for c, age in zip((1.0, 2.0, 4.0), ages) if datetime.now() - age >= first_day)
+        assert spend["this_month"] == pytest.approx(in_month)
+    finally:
+        await _cleanup(user_id)
+
+
+async def test_usage_payg_spend_scoped_to_owner(async_client, monkeypatch):
+    user_id, key = await _setup(default_tier="payg", prepaid=50.0, calls=((1.0, timedelta(hours=1)),))
+    other_id, _ = await _setup(calls=((5.0, timedelta(hours=1)),))
+    shared_id, shared_key = await _setup(key_type=ApiKeyType.chat, calls=((9.0, timedelta(hours=1)),))
+    monkeypatch.setattr(config, "LIBERTAI_CHAT_API_KEY", shared_key)
+    try:
+        spend = (await async_client.get("/usage", headers=_bearer(key))).json()["spend"]
+        assert spend["last_24h"] == pytest.approx(1.0)
+    finally:
+        for uid in (user_id, other_id, shared_id):
+            await _cleanup(uid)
+
+
+async def test_usage_shared_chat_key_spend_not_counted_for_its_owner(async_client, monkeypatch):
+    user_id, key = await _setup(default_tier="payg", prepaid=50.0, calls=((1.0, timedelta(hours=1)),))
+    async with AsyncSessionLocal() as db:
+        shared = ApiKeyDB(key=ApiKeyDB.generate_key(), name=uuid.uuid4().hex, user_id=user_id, type=ApiKeyType.chat)
+        db.add(shared)
+        await db.flush()
+        call = InferenceCall(api_key_id=shared.id, credits_used=9.0, model_name="m", tier_credits_used=0.0)
+        call.used_at = datetime.now() - timedelta(hours=1)
+        db.add(call)
+        await db.commit()
+        shared_key = shared.key
+    monkeypatch.setattr(config, "LIBERTAI_CHAT_API_KEY", shared_key)
+    try:
+        spend = (await async_client.get("/usage", headers=_bearer(key))).json()["spend"]
+        assert spend["last_24h"] == pytest.approx(1.0)
+    finally:
+        await _cleanup(user_id)
+
+
+async def test_usage_payg_with_cap(async_client):
+    user_id, key = await _setup(default_tier="payg", prepaid=50.0, cap=10.0, calls=((4.0, timedelta(hours=1)),))
+    try:
+        body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert body["monthly_spend_cap"] == {"limit": 10.0, "used": pytest.approx(4.0)}
+        assert body["balance"] == pytest.approx(6.0)
+    finally:
+        await _cleanup(user_id)
+
+
+async def test_usage_payg_with_active_sub_reports_plan_shape(async_client):
+    user_id, key = await _setup(
+        default_tier="payg", sub_tier="plus", sub_period_end=datetime.now() + timedelta(days=5)
+    )
+    try:
+        body = (await async_client.get("/usage", headers=_bearer(key))).json()
+        assert body["plan"] == "plus"
+        assert "current_period_end" in body
+        assert "balance" not in body
+    finally:
+        await _cleanup(user_id)
+
+
+async def test_usage_openapi_still_generates(async_client):
+    resp = await async_client.get("/openapi.json")
+    assert resp.status_code == 200
+
+
+def test_plan_usage_response_covers_every_subscription_tier():
+    assert set(get_args(PlanUsageResponse.model_fields["plan"].annotation)) == set(SUBSCRIPTION_TIERS)
