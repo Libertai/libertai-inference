@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import and_, delete, select, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql import func as sql_func
 
 from src.config import config
@@ -34,7 +35,7 @@ from src.models.entitlement_window import EntitlementWindow
 from src.models.inference_call import InferenceCall
 from src.models.plan_subscription import PlanSubscription
 from src.models.user import User
-from src.subscription_tiers import DEFAULT_TIER, TierConfig, get_tier
+from src.subscription_tiers import DEFAULT_TIER, PRODUCT_LIBERTAI, TierConfig, get_tier
 
 # Minimum prepaid balance required to cover an inference call once tier windows
 # are exhausted (matches the legacy gateway threshold).
@@ -224,22 +225,34 @@ async def _active_window(db: AsyncSession, user_id: uuid.UUID, kind: str, now: d
 
 
 async def get_active_plan(db: AsyncSession, user_id: uuid.UUID) -> tuple[str, datetime | None]:
-    """Tier and cycle end of the user's active subscription (no subscription => free, no end).
+    """Tier and cycle end of the user's active LibertAI subscription; without one, the user's
+    ``default_tier`` (NULL => free) and no end.
 
     The end is nullable even on an active row: activation keeps the subscription when the
     provider's cycle dates can't be read.
     """
     row = (
         await db.execute(
-            select(PlanSubscription.tier, PlanSubscription.current_period_end).where(
-                PlanSubscription.user_id == user_id,
-                PlanSubscription.status == "active",
-            )
+            select(User.default_tier, PlanSubscription.tier, PlanSubscription.current_period_end)
+            .outerjoin(PlanSubscription, _active_libertai_subscription_join())
+            .where(User.id == user_id)
         )
     ).first()
     if row is None:
         return DEFAULT_TIER, None
-    return row[0], row[1]
+    default_tier, sub_tier, period_end = row
+    if sub_tier is not None:
+        return sub_tier, period_end
+    return default_tier or DEFAULT_TIER, None
+
+
+def _active_libertai_subscription_join() -> ColumnElement[bool]:
+    # Conditions live in the ON clause: in WHERE they would drop users without a subscription.
+    return and_(
+        PlanSubscription.user_id == User.id,
+        PlanSubscription.status == "active",
+        PlanSubscription.product == PRODUCT_LIBERTAI,
+    )
 
 
 async def _usage_since(db: AsyncSession, user_id: uuid.UUID, cutoff: datetime) -> float:
@@ -385,18 +398,18 @@ async def monthly_charge_room(
 
 
 async def active_tiers_by_users(db: AsyncSession, user_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
-    """Batched active-subscription tier per user (absent => free)."""
+    """Batched ``get_active_plan`` tier per user: active LibertAI subscription, else
+    ``default_tier`` (NULL => free). Unknown user ids are absent."""
     if not user_ids:
         return {}
     rows = (
         await db.execute(
-            select(PlanSubscription.user_id, PlanSubscription.tier).where(
-                PlanSubscription.user_id.in_(user_ids),
-                PlanSubscription.status == "active",
-            )
+            select(User.id, User.default_tier, PlanSubscription.tier)
+            .outerjoin(PlanSubscription, _active_libertai_subscription_join())
+            .where(User.id.in_(user_ids))
         )
     ).all()
-    return {row[0]: row[1] for row in rows}
+    return {user_id: sub_tier or default_tier or DEFAULT_TIER for user_id, default_tier, sub_tier in rows}
 
 
 async def get_allowance_state(

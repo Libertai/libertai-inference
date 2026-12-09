@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import TIMESTAMP, UUID, Boolean, Float, Index, String, func, select
+from sqlalchemy import TIMESTAMP, UUID, Boolean, CheckConstraint, Float, Index, String, func, select
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.models.base import AsyncSessionLocal, Base
@@ -23,7 +23,12 @@ class User(Base):
     __tablename__ = "users"
 
     # One account per canonical address: NULL emails are unconstrained (NULLs are distinct).
-    __table_args__ = (Index("uq_users_email_canonical", canonical_email_expression(), unique=True),)
+    __table_args__ = (
+        Index("uq_users_email_canonical", canonical_email_expression(), unique=True),
+        # get_tier raises on an unknown name inside the gateway whitelist loop, so a bad
+        # hand-set value would fail the refresh for every user.
+        CheckConstraint("default_tier IS NULL OR default_tier IN ('payg')", name="ck_users_default_tier"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, default=uuid.uuid4)
     email: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
@@ -39,6 +44,8 @@ class User(Base):
     window_debt_credits: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
     # Transactional emails (payment failed, cancellation confirm) ignore this flag.
     lifecycle_emails_opt_out: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Tier applied while the user has no active LibertAI subscription. NULL = free. Set via SQL.
+    default_tier: Mapped[str | None] = mapped_column(String, nullable=True)
 
     # NULL = active. Never delete a suspended row: it holds its uq_users_email_canonical slot.
     suspended_at: Mapped[datetime | None] = mapped_column(TIMESTAMP, nullable=True)

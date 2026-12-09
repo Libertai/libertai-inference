@@ -231,3 +231,48 @@ async def test_shared_free_chat_key_always_whitelisted(monkeypatch):
 
     whitelist = (await ApiKeyService.get_admin_all_api_keys()).valid
     assert chat_key.full_key in whitelist
+
+
+async def _make_payg(user_id) -> None:
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        user.default_tier = "payg"
+        await db.commit()
+
+
+async def test_payg_api_call_billed_fully_from_prepaid():
+    address = "0xA9100000000000000000000000000000000000071"
+    user_id = await _seed_user_with_credits(address, 10.0)
+    await _make_payg(user_id)
+    api_key = await ApiKeyService.create_api_key(user_id=user_id, name="payg", user_address=address)
+
+    await ApiKeyService.register_inference_call(key=api_key.full_key, credits_used=0.5, model_name="m")
+
+    assert await _balance(user_id) == pytest.approx(9.5)
+    async with AsyncSessionLocal() as db:
+        state = await get_allowance_state(db, user_id)
+    assert state.window_5h_used == 0.0
+
+
+async def test_payg_chat_key_call_billed_fully_from_prepaid():
+    address = "0xA9100000000000000000000000000000000000072"
+    user_id = await _seed_user_with_credits(address, 10.0)
+    await _make_payg(user_id)
+    chat_key = await ApiKeyService.get_or_create_chat_api_key(user_id=user_id, user_address=address)
+
+    await ApiKeyService.register_inference_call(key=chat_key.full_key, credits_used=0.5, model_name="m")
+
+    assert await _balance(user_id) == pytest.approx(9.5)
+
+
+async def test_payg_key_with_no_credits_not_whitelisted():
+    address = "0xA9100000000000000000000000000000000000073"
+    async with AsyncSessionLocal() as db:
+        user = await get_or_create_user_by_wallet(db, address)
+        await db.commit()
+        user_id = user.id
+    await _make_payg(user_id)
+    api_key = await ApiKeyService.create_api_key(user_id=user_id, name="payg", user_address=address)
+
+    whitelist = (await ApiKeyService.get_admin_all_api_keys()).valid
+    assert api_key.full_key not in whitelist

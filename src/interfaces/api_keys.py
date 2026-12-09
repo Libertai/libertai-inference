@@ -171,7 +171,7 @@ class ApiKeyListResponse(BaseModel):
 class ApiKeyAdminListResponse(BaseModel):
     keys: list[str]
     invalid_keys: dict[str, InvalidKeyInfo] = {}
-    # key -> active tier name ("free"/"go"/"plus"/"max"; liberclaw tier for
+    # key -> active tier name ("free"/"go"/"plus"/"max"/"payg"; liberclaw tier for
     # liberclaw keys). Internal/shared keys are absent.
     tiers: dict[str, str] = {}
 
