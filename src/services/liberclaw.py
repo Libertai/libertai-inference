@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime, timedelta
+from typing import Any, cast
 
-from sqlalchemy import false, not_, or_, select, tuple_, update
+from sqlalchemy import CursorResult, false, not_, or_, select, tuple_, update
 from sqlalchemy.sql import func as sql_func
 
 from src.interfaces.api_keys import ApiKeyType
@@ -199,15 +200,21 @@ class LiberclawService:
             else false()
         )
         async with AsyncSessionLocal() as db:
-            suspended = await db.execute(
-                update(LiberclawUser)
-                .where(listed, LiberclawUser.suspended_at.is_(None))
-                .values(suspended_at=sql_func.now())
+            suspended = cast(
+                CursorResult[Any],
+                await db.execute(
+                    update(LiberclawUser)
+                    .where(listed, LiberclawUser.suspended_at.is_(None))
+                    .values(suspended_at=sql_func.now())
+                ),
             )
-            unsuspended = await db.execute(
-                update(LiberclawUser)
-                .where(LiberclawUser.suspended_at.isnot(None), not_(listed))
-                .values(suspended_at=None)
+            unsuspended = cast(
+                CursorResult[Any],
+                await db.execute(
+                    update(LiberclawUser)
+                    .where(LiberclawUser.suspended_at.isnot(None), not_(listed))
+                    .values(suspended_at=None)
+                ),
             )
             await db.commit()
             return suspended.rowcount, unsuspended.rowcount
