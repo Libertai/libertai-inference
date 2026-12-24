@@ -152,6 +152,11 @@ def _live_keys(stmt):
     )
 
 
+# Usage surfaces merged by the "all" top-usage view. x402 is anonymous and pool is internal,
+# so neither has ranked consumers.
+_TOP_USAGE_ALL_TYPES = (ApiKeyType.api, ApiKeyType.cli, ApiKeyType.chat, ApiKeyType.liberclaw)
+
+
 class StatsService:
     @staticmethod
     async def get_dashboard_stats(user_id: uuid.UUID, address: str) -> DashboardStats:
@@ -2158,22 +2163,70 @@ class StatsService:
 
     @staticmethod
     async def get_top_usage(
-        key_type: ApiKeyType, start_date: date, end_date: date, group_by: str, limit: int
+        key_type: ApiKeyType | None, start_date: date, end_date: date, group_by: str, limit: int
     ) -> GlobalTopUsageStats:
-        """Top usage consumers for one usage type, ranked by credits spent.
+        """Top usage consumers for one usage type, or all of them when ``key_type`` is None.
 
-        Identity is the owning account user for api/cli/chat (one row per user) or the
-        liberclaw identity for liberclaw keys; ``group_by="api_key"`` switches grouping to
-        one row per key, so a user with several keys appears once per key (duplicate
-        emails). Keys with no identity (legacy) are excluded; x402 is anonymous and
-        returns empty. Chat spend is priced from the tokens (see ``_chat_credits_by``), so
-        chat rows are ranked in Python instead of by the database.
+        With ``key_type=None`` the api, cli, chat and liberclaw leaderboards are merged by
+        identity before ranking, so spend and calls across surfaces add up per user (or per
+        key when ``group_by="api_key"``); x402 (anonymous) and pool (internal) are excluded.
+        For a single type the identity is the owning account user for api/cli/chat (one row
+        per user) or the liberclaw identity for liberclaw keys; ``group_by="api_key"``
+        switches grouping to one row per key, so a user with several keys appears once per
+        key (duplicate emails). Keys with no identity (legacy) are excluded; x402 is
+        anonymous and returns empty. Chat spend is priced from the tokens (see
+        ``_chat_credits_by``), so chat rows are ranked in Python instead of by the database.
         """
+        if key_type is None:
+            return await StatsService._get_all_top_usage(start_date, end_date, group_by, limit)
+        total, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, limit)
+        return GlobalTopUsageStats(rows=[row for _, row in ranked], total=total)
+
+    @staticmethod
+    async def _get_all_top_usage(start_date: date, end_date: date, group_by: str, limit: int) -> GlobalTopUsageStats:
+        """Merge every usage surface's leaderboard by identity, then re-rank by credits spent.
+
+        Each surface is fetched without a limit because a consumer outside a surface's own
+        top-N can still belong in the merged leaderboard. The cost is materializing every
+        active identity (and the full chat pricing pass) per surface for the window.
+        """
+        try:
+            merged: dict[str, TopUsageRow] = {}
+            for key_type in _TOP_USAGE_ALL_TYPES:
+                _, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, None)
+                for identity, row in ranked:
+                    existing = merged.get(identity)
+                    if existing is None:
+                        merged[identity] = row
+                        continue
+                    merged[identity] = TopUsageRow(
+                        rank=0,
+                        user_label=existing.user_label,
+                        api_key_label=existing.api_key_label,
+                        credits_spent=round(existing.credits_spent + row.credits_spent, 2),
+                        calls=existing.calls + row.calls,
+                        account_created_at=existing.account_created_at,
+                        api_key_created_at=existing.api_key_created_at,
+                    )
+            ordered = sorted(merged.items(), key=lambda item: (-item[1].credits_spent, -item[1].calls, item[0]))
+            rows = [row.model_copy(update={"rank": i + 1}) for i, (_, row) in enumerate(ordered[:limit])]
+            return GlobalTopUsageStats(rows=rows, total=len(merged))
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error retrieving top usage: {e!s}", exc_info=True)
+            raise HTTPException(status_code=500, detail="Internal server error")
+
+    @staticmethod
+    async def _top_usage_for_type(
+        key_type: ApiKeyType, start_date: date, end_date: date, group_by: str, limit: int | None
+    ) -> tuple[int, list[tuple[str, TopUsageRow]]]:
+        """One usage type's leaderboard with each row's identity key (``user:``/``liberclaw:``/``key:``)."""
         if key_type == ApiKeyType.x402:
-            return GlobalTopUsageStats(rows=[], total=0)
+            return 0, []
         if key_type == ApiKeyType.pool:
             # Internal pool keys: not a usage surface, nothing to rank.
-            return GlobalTopUsageStats(rows=[], total=0)
+            return 0, []
 
         try:
             async with AsyncSessionLocal() as db:
@@ -2206,6 +2259,7 @@ class StatsService:
                     # key's row (labeled "unknown") with its full usage.
                     rows_stmt = (
                         select(
+                            ApiKey.id.label("api_key_id"),
                             ApiKey.key.label("api_key"),
                             ApiKey.created_at.label("api_key_created_at"),
                             User.email.label("email"),
@@ -2237,7 +2291,7 @@ class StatsService:
                         )
                         .order_by(credits_expr.desc(), calls_expr.desc(), ApiKey.id)
                     )
-                    if not is_chat:
+                    if not is_chat and limit is not None:
                         rows_stmt = rows_stmt.limit(limit)
                     raw_rows = (await db.execute(rows_stmt)).all()
                     chat_credits = await StatsService._chat_credits_by(db, ApiKey.key, conditions) if is_chat else {}
@@ -2258,30 +2312,33 @@ class StatsService:
                         )
                     ).scalar() or 0
                     rows = [
-                        TopUsageRow(
-                            rank=i + 1,
-                            # user_id / lib_user_id as final fallback mirrors _user_label's
-                            # str(user.id): a user with no contact info still gets a label
-                            # instead of user_label=None → pydantic 500.
-                            user_label=_row_user_label(
-                                email=r.email,
-                                address=r.address,
-                                display_name=r.display_name,
-                                fallback=r.user_id or r.lib_user_id,
+                        (
+                            f"key:{r.api_key_id}",
+                            TopUsageRow(
+                                rank=i + 1,
+                                # user_id / lib_user_id as final fallback mirrors _user_label's
+                                # str(user.id): a user with no contact info still gets a label
+                                # instead of user_label=None → pydantic 500.
+                                user_label=_row_user_label(
+                                    email=r.email,
+                                    address=r.address,
+                                    display_name=r.display_name,
+                                    fallback=r.user_id or r.lib_user_id,
+                                ),
+                                api_key_label=ApiKey.mask_key_string(r.api_key),
+                                credits_spent=round(
+                                    chat_credits.get(r.api_key, 0.0) if is_chat else float(r.credits or 0), 2
+                                ),
+                                calls=int(r.calls or 0),
+                                account_created_at=(r.user_created_at or r.lib_created_at).isoformat()
+                                if (r.user_created_at or r.lib_created_at)
+                                else None,
+                                api_key_created_at=r.api_key_created_at.isoformat() if r.api_key_created_at else None,
                             ),
-                            api_key_label=ApiKey.mask_key_string(r.api_key),
-                            credits_spent=round(
-                                chat_credits.get(r.api_key, 0.0) if is_chat else float(r.credits or 0), 2
-                            ),
-                            calls=int(r.calls or 0),
-                            account_created_at=(r.user_created_at or r.lib_created_at).isoformat()
-                            if (r.user_created_at or r.lib_created_at)
-                            else None,
-                            api_key_created_at=r.api_key_created_at.isoformat() if r.api_key_created_at else None,
                         )
                         for i, r in enumerate(raw_rows)
                     ]
-                    return GlobalTopUsageStats(rows=rows, total=int(total))
+                    return int(total), rows
 
                 # One row per user (or liberclaw identity): keys of one user are merged.
                 # Grouping by identity id (liberclaw_users.id / users.id) is exact; grouping
@@ -2289,6 +2346,7 @@ class StatsService:
                 ident_cols: list[Label] = []
                 if is_lib:
                     ident_cols = [
+                        cast(LiberclawUser.id, String).label("liberclaw_id"),
                         cast(LiberclawUser.user_id, String).label("user_id_label"),
                         literal(None, String).label("display_name"),
                         LiberclawUser.created_at.label("user_created_at"),
@@ -2338,7 +2396,7 @@ class StatsService:
                 # credits and calls must not reshuffle between requests.
                 ident_order = (LiberclawUser.id if is_lib else User.id).desc()
                 ident_stmt = ident_stmt.order_by(credits_expr.desc(), calls_expr.desc(), ident_order)
-                if not is_chat:
+                if not is_chat and limit is not None:
                     ident_stmt = ident_stmt.limit(limit)
                 ident_rows = (await db.execute(ident_stmt)).all()
                 chat_credits = await StatsService._chat_credits_by(db, ApiKey.user_id, conditions) if is_chat else {}
@@ -2359,20 +2417,24 @@ class StatsService:
                         label = _row_user_label(
                             email=r.email, address=r.address, display_name=r.display_name, fallback=r.user_id
                         )
+                    identity = f"liberclaw:{r.liberclaw_id}" if is_lib else f"user:{r.user_id}"
                     rows.append(
-                        TopUsageRow(
-                            rank=i + 1,
-                            user_label=label,
-                            api_key_label=None,
-                            credits_spent=round(
-                                chat_credits.get(str(r.user_id), 0.0) if is_chat else float(r.credits or 0), 2
+                        (
+                            identity,
+                            TopUsageRow(
+                                rank=i + 1,
+                                user_label=label,
+                                api_key_label=None,
+                                credits_spent=round(
+                                    chat_credits.get(str(r.user_id), 0.0) if is_chat else float(r.credits or 0), 2
+                                ),
+                                calls=int(r.calls or 0),
+                                account_created_at=r.user_created_at.isoformat() if r.user_created_at else None,
+                                api_key_created_at=None,
                             ),
-                            calls=int(r.calls or 0),
-                            account_created_at=r.user_created_at.isoformat() if r.user_created_at else None,
-                            api_key_created_at=None,
                         )
                     )
-                return GlobalTopUsageStats(rows=rows, total=int(total))
+                return int(total), rows
         except Exception as e:
             logger.error(f"Error retrieving top usage: {e!s}", exc_info=True)
             raise HTTPException(status_code=500, detail="Internal server error")

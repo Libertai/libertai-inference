@@ -209,7 +209,9 @@ async def get_subscriptions_churn(
     dependencies=[Depends(require_staff)],
 )
 async def get_top_usage(
-    type: ApiKeyType = Query(..., description="Usage type to rank: api, cli, chat or liberclaw"),
+    type: ApiKeyType | None = Query(
+        None, description="Usage type to rank: api, cli, chat or liberclaw; omitted = all"
+    ),
     start_date: date = Query(..., description="Start date in format YYYY-MM-DD"),
     end_date: date = Query(..., description="End date in format YYYY-MM-DD"),
     group_by: Literal["user", "api_key"] = Query(

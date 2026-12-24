@@ -244,6 +244,11 @@ async def test_top_usage_excludes_suspended_accounts():
     assert all(row.credits_spent != 100.0 for row in by_key.rows)
     assert all(row.user_label != "unknown" for row in by_key.rows)
 
+    all_users = await StatsService.get_top_usage(None, START, END, "user", 10)
+    assert all_users.total == 3
+    assert all(row.credits_spent != 100.0 for row in all_users.rows)
+    assert all_users.rows[0].credits_spent == 12.5
+
 
 async def test_top_usage_liberclaw_identity():
     await _seed()
@@ -252,6 +257,39 @@ async def test_top_usage_liberclaw_identity():
     assert stats.total == 1
     assert stats.rows[0].user_label == LC_TAG
     assert stats.rows[0].credits_spent == 7.0
+
+
+async def test_top_usage_all_grouped_by_user():
+    """``key_type=None`` merges each user's spend and calls across api, cli and chat."""
+    await _seed()
+
+    stats = await StatsService.get_top_usage(None, START, END, "user", 10)
+    # u1 (9.5 api + 1.0 cli + 2.0 chat), liberclaw identity (7.0), u2 (2.0).
+    assert stats.total == 3
+    assert [row.credits_spent for row in stats.rows] == [12.5, 7.0, 2.0]
+    assert [row.calls for row in stats.rows] == [6, 1, 1]
+    assert stats.rows[0].api_key_label is None
+    assert stats.rows[1].user_label == LC_TAG
+
+
+async def test_top_usage_all_grouped_by_api_key():
+    await _seed()
+
+    stats = await StatsService.get_top_usage(None, START, END, "api_key", 10)
+    # Six keys across all four surfaces; ties on credits are broken by calls.
+    assert stats.total == 6
+    assert [row.credits_spent for row in stats.rows] == [9.0, 7.0, 2.0, 2.0, 1.0, 0.5]
+    assert [row.calls for row in stats.rows] == [2, 1, 2, 1, 1, 1]
+    assert all(row.api_key_label is not None for row in stats.rows)
+
+
+async def test_top_usage_all_respects_limit():
+    await _seed()
+
+    stats = await StatsService.get_top_usage(None, START, END, "user", 1)
+    assert len(stats.rows) == 1
+    assert stats.rows[0].credits_spent == 12.5
+    assert stats.total == 3
 
 
 async def test_top_usage_x402_is_empty():
