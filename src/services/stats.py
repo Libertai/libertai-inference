@@ -2177,40 +2177,45 @@ class StatsService:
         anonymous and returns empty. Chat spend is priced from the tokens (see
         ``_chat_credits_by``), so chat rows are ranked in Python instead of by the database.
         """
+        if key_type is None:
+            return await StatsService._get_all_top_usage(start_date, end_date, group_by, limit)
+        total, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, limit)
+        return GlobalTopUsageStats(rows=[row for _, row in ranked], total=total)
+
+    @staticmethod
+    async def _get_all_top_usage(start_date: date, end_date: date, group_by: str, limit: int) -> GlobalTopUsageStats:
+        """Merge every usage surface's leaderboard by identity, then re-rank by credits spent.
+
+        Each surface is fetched without a limit because a consumer outside a surface's own
+        top-N can still belong in the merged leaderboard. The cost is materializing every
+        active identity (and the full chat pricing pass) per surface for the window.
+        """
         try:
-            if key_type is None:
-                return await StatsService._get_all_top_usage(start_date, end_date, group_by, limit)
-            total, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, limit)
-            return GlobalTopUsageStats(rows=[row for _, row in ranked], total=total)
+            merged: dict[str, TopUsageRow] = {}
+            for key_type in _TOP_USAGE_ALL_TYPES:
+                _, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, None)
+                for identity, row in ranked:
+                    existing = merged.get(identity)
+                    if existing is None:
+                        merged[identity] = row
+                        continue
+                    merged[identity] = TopUsageRow(
+                        rank=0,
+                        user_label=existing.user_label,
+                        api_key_label=existing.api_key_label,
+                        credits_spent=round(existing.credits_spent + row.credits_spent, 2),
+                        calls=existing.calls + row.calls,
+                        account_created_at=existing.account_created_at,
+                        api_key_created_at=existing.api_key_created_at,
+                    )
+            ordered = sorted(merged.items(), key=lambda item: (-item[1].credits_spent, -item[1].calls, item[0]))
+            rows = [row.model_copy(update={"rank": i + 1}) for i, (_, row) in enumerate(ordered[:limit])]
+            return GlobalTopUsageStats(rows=rows, total=len(merged))
         except HTTPException:
             raise
         except Exception as e:
             logger.error(f"Error retrieving top usage: {e!s}", exc_info=True)
             raise HTTPException(status_code=500, detail="Internal server error")
-
-    @staticmethod
-    async def _get_all_top_usage(start_date: date, end_date: date, group_by: str, limit: int) -> GlobalTopUsageStats:
-        """Merge every usage surface's leaderboard by identity, then re-rank by credits spent."""
-        merged: dict[str, TopUsageRow] = {}
-        for key_type in _TOP_USAGE_ALL_TYPES:
-            _, ranked = await StatsService._top_usage_for_type(key_type, start_date, end_date, group_by, None)
-            for identity, row in ranked:
-                existing = merged.get(identity)
-                if existing is None:
-                    merged[identity] = row
-                    continue
-                merged[identity] = TopUsageRow(
-                    rank=0,
-                    user_label=existing.user_label,
-                    api_key_label=existing.api_key_label,
-                    credits_spent=round(existing.credits_spent + row.credits_spent, 2),
-                    calls=existing.calls + row.calls,
-                    account_created_at=existing.account_created_at,
-                    api_key_created_at=existing.api_key_created_at,
-                )
-        ordered = sorted(merged.items(), key=lambda item: (-item[1].credits_spent, -item[1].calls, item[0]))
-        rows = [row.model_copy(update={"rank": i + 1}) for i, (_, row) in enumerate(ordered[:limit])]
-        return GlobalTopUsageStats(rows=rows, total=len(merged))
 
     @staticmethod
     async def _top_usage_for_type(
