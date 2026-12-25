@@ -49,6 +49,9 @@ async def check_extra_usage_caps() -> int:
         if not users:
             return 0
         overflow = await month_overflow_by_users(db, {u.id for u in users}, now)
+        # Detached: a rollback expires every attached instance, and reading an expired
+        # attribute raises under asyncio.
+        db.expunge_all()
         for user in users:
             cap = user.monthly_extra_credit_cap
             assert cap is not None  # filtered above; for the type checker
