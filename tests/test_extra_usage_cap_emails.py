@@ -128,6 +128,33 @@ async def test_one_failure_does_not_resend_the_rest(monkeypatch):
         await _cleanup(good, bad)
 
 
+async def test_users_after_a_failed_send_are_still_warned(monkeypatch):
+    """The first send of the sweep fails, whichever user it is for: the others get their mail."""
+    user_ids = [(await _setup(cap=10.0, overflow=8.0))[0] for _ in range(3)]
+    real_send = lifecycle.send_email
+    attempts: list[str] = []
+
+    async def first_send_fails(to, *args, **kwargs):
+        attempts.append(to)
+        if len(attempts) == 1:
+            raise RuntimeError("transport exploded")
+        return await real_send(to, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "send_email", first_send_fails)
+    try:
+        assert await check_extra_usage_caps() == 2
+        assert len(set(attempts)) == 3
+        assert sorted([len(await _send_types(user_id)) for user_id in user_ids]) == [0, 1, 1]
+
+        # Only the failed user is still due on the next run.
+        assert await check_extra_usage_caps() == 1
+        assert attempts[3:] == attempts[:1]
+        for user_id in user_ids:
+            assert await _send_types(user_id) == ["extra_usage_cap_75"]
+    finally:
+        await _cleanup(*user_ids)
+
+
 async def test_no_warning_once_the_cap_is_reached():
     """Past the cap the keys are already blocked, so the "usage will pause" warning is wrong."""
     user_id, _ = await _setup(cap=10.0, overflow=10.4)  # 104%
