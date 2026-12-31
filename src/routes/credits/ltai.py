@@ -13,7 +13,6 @@ from src.config import config
 from src.interfaces.credits import CreditTransactionProvider, QuoteToken
 from src.models.base import AsyncSessionLocal
 from src.models.credit_transaction import CreditTransaction
-from src.routes.credits import router
 from src.services.credit import CreditService
 from src.services.solana import SolanaService
 from src.services.token_quote import claim_quote
@@ -34,7 +33,6 @@ with open(os.path.join(code_dir, "../../abis/LTAIPaymentProcessor.json"), "r") a
 
 
 @scheduler.scheduled_job("interval", seconds=60)
-@router.post("/ltai/base/process", description="Process credit purchase with $LTAI transactions in Base")  # type: ignore
 @single_runner(LTAI_BASE_LOCK_ID, skip_result=[])
 async def process_base_ltai_transactions() -> list[str]:
     try:
@@ -80,7 +78,6 @@ async def process_base_ltai_transactions() -> list[str]:
 
 
 @scheduler.scheduled_job("interval", seconds=100)
-@router.post("/ltai/solana/process", description="Process credit purchase with $LTAI in solana blockchain")  # type: ignore
 @single_runner(LTAI_SOLANA_LOCK_ID, skip_result=[])
 async def process_solana_ltai_transactions() -> list[str]:
     processed_transactions: list[str] = []
