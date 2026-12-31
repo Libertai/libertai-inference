@@ -24,7 +24,6 @@ logger = setup_logger(__name__)
 
 
 @scheduler.scheduled_job("interval", hours=1)
-@router.post("/update-expired", description="Deactivate credits with a past expiration date.")  # type: ignore
 async def update_expired_credit_transactions() -> ExpiredCreditTransactionsResponse:
     try:
         async with AsyncSessionLocal() as db:
