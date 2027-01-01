@@ -78,7 +78,13 @@ from src.models.plan_subscription import UNPAID_CHECKOUT_STATUSES, PlanSubscript
 from src.models.plan_subscription_event import PlanSubscriptionEvent
 from src.models.user import User
 from src.services.aleph import aleph_service
-from src.services.entitlement import WINDOW_5H, WINDOW_WEEKLY, used_percent, window_usage_by_users
+from src.services.entitlement import (
+    WINDOW_5H,
+    WINDOW_WEEKLY,
+    active_tiers_by_users,
+    used_percent,
+    window_usage_by_users,
+)
 from src.services.payments.credit_subscription import CREDITS_PROVIDER
 from src.subscription_tiers import DEFAULT_TIER, PAID_TIERS, PRODUCT_LIBERTAI, TierConfig, get_tier
 from src.utils.logger import setup_logger
@@ -2202,6 +2208,7 @@ class StatsService:
                     merged[identity] = TopUsageRow(
                         rank=0,
                         user_label=existing.user_label,
+                        plan=existing.plan,
                         api_key_label=existing.api_key_label,
                         credits_spent=round(existing.credits_spent + row.credits_spent, 2),
                         calls=existing.calls + row.calls,
@@ -2267,6 +2274,8 @@ class StatsService:
                             User.display_name.label("display_name"),
                             cast(User.id, String).label("user_id"),
                             User.created_at.label("user_created_at"),
+                            User.default_tier.label("default_tier"),
+                            func.max(PlanSubscription.tier).label("sub_tier"),
                             LiberclawUser.user_id.label("lib_user_id"),
                             LiberclawUser.created_at.label("lib_created_at"),
                             credits_expr.label("credits"),
@@ -2276,6 +2285,14 @@ class StatsService:
                         .join(ApiKey, call_table.api_key_id == ApiKey.id)
                         .outerjoin(User, ApiKey.user_id == User.id)
                         .outerjoin(LiberclawUser, ApiKey.liberclaw_user_id == LiberclawUser.id)
+                        .outerjoin(
+                            PlanSubscription,
+                            and_(
+                                PlanSubscription.user_id == ApiKey.user_id,
+                                PlanSubscription.status == "active",
+                                PlanSubscription.product == PRODUCT_LIBERTAI,
+                            ),
+                        )
                         .where(*conditions, or_(ApiKey.user_id.is_(None), User.suspended_at.is_(None)))
                         .group_by(
                             ApiKey.id,
@@ -2286,6 +2303,7 @@ class StatsService:
                             User.created_at,
                             User.address,
                             User.id,
+                            User.default_tier,
                             LiberclawUser.user_id,
                             LiberclawUser.created_at,
                         )
@@ -2325,6 +2343,7 @@ class StatsService:
                                     display_name=r.display_name,
                                     fallback=r.user_id or r.lib_user_id,
                                 ),
+                                plan="liberclaw" if is_lib else (r.sub_tier or r.default_tier or DEFAULT_TIER),
                                 api_key_label=ApiKey.mask_key_string(r.api_key),
                                 credits_spent=round(
                                     chat_credits.get(r.api_key, 0.0) if is_chat else float(r.credits or 0), 2
@@ -2367,6 +2386,8 @@ class StatsService:
                         cast(User.display_name, String).label("display_name"),
                         cast(User.id, String).label("user_id"),
                         User.created_at.label("user_created_at"),
+                        User.default_tier.label("default_tier"),
+                        func.max(PlanSubscription.tier).label("sub_tier"),
                         credits_expr.label("credits"),
                         calls_expr.label("calls"),
                     ]
@@ -2389,9 +2410,18 @@ class StatsService:
                         LiberclawUser.id
                     )
                 else:
-                    ident_stmt = ident_stmt.join(
-                        User, and_(ApiKey.user_id == User.id, User.suspended_at.is_(None))
-                    ).group_by(User.id)
+                    ident_stmt = (
+                        ident_stmt.join(User, and_(ApiKey.user_id == User.id, User.suspended_at.is_(None)))
+                        .outerjoin(
+                            PlanSubscription,
+                            and_(
+                                PlanSubscription.user_id == User.id,
+                                PlanSubscription.status == "active",
+                                PlanSubscription.product == PRODUCT_LIBERTAI,
+                            ),
+                        )
+                        .group_by(User.id)
+                    )
                 # Identity-id tie-breaker (mirrors get_active_users): rows tied on both
                 # credits and calls must not reshuffle between requests.
                 ident_order = (LiberclawUser.id if is_lib else User.id).desc()
@@ -2424,6 +2454,7 @@ class StatsService:
                             TopUsageRow(
                                 rank=i + 1,
                                 user_label=label,
+                                plan="liberclaw" if is_lib else (r.sub_tier or r.default_tier or DEFAULT_TIER),
                                 api_key_label=None,
                                 credits_spent=round(
                                     chat_credits.get(str(r.user_id), 0.0) if is_chat else float(r.credits or 0), 2
@@ -2450,6 +2481,7 @@ class StatsService:
         separately (per-user SUM/COUNT/MIN/MAX) and merged in Python — bounded by the
         number of distinct active users — then ranked by credits spent, calls as
         tie-breaker. Chat spend is priced from the tokens (see ``_chat_credits_by``).
+        ``plan`` is the user's current plan (active subscription tier, else default_tier or free).
         """
         try:
             async with AsyncSessionLocal() as db:
@@ -2539,11 +2571,13 @@ class StatsService:
                         .all()
                     )
                     users_by_id = {u.id: u for u in page_users}
+                    plans = await active_tiers_by_users(db, set(users_by_id))
                     for user_id, agg in page:
                         user = users_by_id.get(user_id)
                         users.append(
                             ActiveUserRow(
                                 user_label=_user_label(user) if user else str(user_id),
+                                plan=plans.get(user_id, DEFAULT_TIER),
                                 credits_spent=round(agg["credits"], 2),
                                 calls=agg["calls"],
                                 first_active_at=agg["first_active"].isoformat() if agg["first_active"] else None,

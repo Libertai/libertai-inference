@@ -519,6 +519,9 @@ class GlobalSubscriptionsChurnStats(BaseModel):
 class TopUsageRow(BaseModel):
     """One row of the top-users-by-usage table.
 
+    ``plan`` is the consumer's current plan: active LibertAI subscription tier, else
+    ``default_tier`` (``payg``) or ``free``; ``liberclaw`` for liberclaw identities.
+
     ``api_key_label`` identifies the key without exposing key material: a masked
     ``prefix…suffix`` window into the raw key. When grouping by user (one row per user)
     the key column is None.
@@ -526,6 +529,7 @@ class TopUsageRow(BaseModel):
 
     rank: int
     user_label: str
+    plan: str
     api_key_label: str | None
     credits_spent: float
     calls: int
@@ -553,6 +557,7 @@ class ActiveUserRow(BaseModel):
     """
 
     user_label: str
+    plan: str
     credits_spent: float
     calls: int
     first_active_at: str | None
